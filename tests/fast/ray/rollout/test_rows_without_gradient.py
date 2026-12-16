@@ -1,10 +1,14 @@
 from types import SimpleNamespace
 
 import pytest
+import torch
 
+from miles.backends.training_utils.data import context_parallel as cp_utils
+from miles.backends.training_utils.metrics import log_utils
 from miles.ray.rollout.train_data_conversion import (
     _rows_of_training_side_schedule,
     _rows_without_gradient,
+    process_rollout_data_shard,
     split_train_data_by_dp,
     split_train_data_by_dp_raw,
 )
@@ -26,6 +30,8 @@ def _policy_gradient_args(**overrides) -> SimpleNamespace:
         calculate_per_token_loss=False,
         enable_mtp_training=False,
         custom_model_provider_path=None,
+        rollout_data_postprocess_path=None,
+        log_correct_samples=False,
         delay_split_train_data_by_dp=False,
         enable_witness=False,
         enable_sample_ownership_checker=False,
@@ -55,6 +61,8 @@ class TestSampleWithoutLossHasNoGradient:
             {"enable_mtp_training": True},
             {"custom_model_provider_path": "pkg.fn"},
             {"loss_type": "custom_loss"},
+            {"rollout_data_postprocess_path": "pkg.postprocess"},
+            {"log_correct_samples": True},
             {"calculate_per_token_loss": True},
             {"delay_split_train_data_by_dp": True, "enable_witness": True},
             {"delay_split_train_data_by_dp": True, "enable_sample_ownership_checker": True},
@@ -264,3 +272,54 @@ class TestRowsOfTrainingSideSchedule:
         shards = split_train_data_by_dp_raw(_training_side_args(), data, dp_size=2)
 
         assert all("num_local_rows_per_step" not in shard and "trained_seq_lens" not in shard for shard in shards)
+
+
+class TestLogCorrectSamplesIntegration:
+    @pytest.fixture(autouse=True)
+    def _dp1_log_env(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        parallel_state = SimpleNamespace(
+            tp=SimpleNamespace(rank=0),
+            cp=SimpleNamespace(size=1),
+            effective_dp=SimpleNamespace(size=1),
+            is_pp_last_stage=True,
+        )
+        monkeypatch.setattr(log_utils, "get_parallel_state", lambda: parallel_state)
+        monkeypatch.setattr(cp_utils, "get_parallel_state", lambda: parallel_state)
+        monkeypatch.setattr(log_utils, "gather_log_data", lambda metric_name, args, rollout_id, log_dict: log_dict)
+
+    def test_log_correct_samples_keeps_all_correct_zero_advantage_groups(self) -> None:
+        """All-correct GRPO groups have zero advantage; keeping them preserves raw_reward alignment and entropy."""
+        policy_args = _policy_gradient_args(log_correct_samples=True)
+        split_args = _training_side_args(
+            global_batch_size=4,
+            sample_without_loss_has_no_gradient=_sample_without_loss_has_no_gradient(policy_args),
+            zero_advantage_has_no_gradient=_zero_advantage_has_no_gradient(policy_args),
+        )
+        # Rows 0-1: mixed group [1, 0]; rows 2-3: all-correct group [1, 1] -> zero GRPO advantage.
+        batch = {
+            "tokens": [[1, 2, 3], [1, 2, 3], [1, 2, 3, 4], [1, 2, 3, 4]],
+            "total_lengths": [3, 3, 4, 4],
+            "response_lengths": [2, 2, 3, 3],
+            "loss_masks": [torch.ones(length, dtype=torch.int32) for length in (2, 2, 3, 3)],
+            "raw_reward": [1.0, 0.0, 1.0, 1.0],
+            "rewards": [0.5, -0.5, 0.0, 0.0],
+        }
+        [shard] = split_train_data_by_dp_raw(split_args, batch, dp_size=1)
+        rollout_data = process_rollout_data_shard(split_args, shard)
+        rollout_data["log_probs"] = [torch.full((length,), -2.0) for length in rollout_data["response_lengths"]]
+
+        log_utils.log_rollout_data(
+            0,
+            SimpleNamespace(
+                ci_test=False,
+                qkv_format="thd",
+                log_multi_turn=False,
+                log_passrate=False,
+                log_correct_samples=True,
+                rollout_max_response_len=8,
+            ),
+            rollout_data,
+        )
+
+        assert rollout_data["correct_response_lengths"] == [2, 3, 3]
+        assert rollout_data["correct_entropy"] == pytest.approx([6.0, 6.0, 6.0])
